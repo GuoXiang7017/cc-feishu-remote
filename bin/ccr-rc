@@ -1,0 +1,407 @@
+#!/bin/bash
+# ccr-rc — 手机遥控项目选择器
+# 用法: ccr-rc start <项目目录> [--accept-backlog] | stop | status | backlog [accept|dismiss <task_id>]
+# 安全模型: 机主亲启(无自启); 单注入目标; 信箱未确认积压不放行; 与 daemon 共享 switch.lock 互斥
+# 产品规则: 归属优先于自动执行; 关闭遥控≠停止任务; 每个异常状态可处置
+
+# ---- 配置(install.sh 生成;含个人化数据,不进仓库) ----
+RC_ENV="${RC_ENV:-$HOME/.config/cc-remote/rc.env}"
+[ -f "$RC_ENV" ] || { echo "ERROR: 缺少配置 $RC_ENV — 请先运行 install.sh" >&2; exit 2; }
+. "$RC_ENV"
+ROOT="${RC_ROOT:?rc.env 缺 RC_ROOT}"
+DDIR="$ROOT/daemon"
+RELAY="${RC_BIN:?rc.env 缺 RC_BIN}/${RC_RELAY_NAME:-ccr-relay}"
+DAEMON="${RC_BIN}/${RC_DAEMON_NAME:-ccr-daemon}"
+CFG="$DDIR/config.json"
+STATE="$DDIR/state.json"
+PIDFILE="$DDIR/daemon.pid"
+QFILE="$DDIR/quiesced.json"
+SWITCH_LOCK="$DDIR/switch.lock"
+CC_PROJECTS="${CC_PROJECTS_DIR:-$HOME/.claude/projects}"
+SELF="$(basename "$0")"
+FAMILY="${RC_FAMILY_TOKEN:-ccr}"   # 进程名共同前缀:陈旧锁持有者识别用(rc/daemon 都含它)
+LOCK_TIMEOUT=30
+
+log() { printf '%s\n' "$*" >&2; }
+die() { log "ERROR: $*"; exit 2; }
+now() { date +%Y-%m-%dT%H:%M:%S%z; }
+
+# ---------- 共享切换锁(与 daemon claim/config 写互斥) ----------
+lock_acquire() { # $1=超时秒
+  local waited=0 lpid cmd
+  while true; do
+    if ( set -o noclobber; printf '%s\n' "$$" > "$SWITCH_LOCK" ) 2>/dev/null; then
+      return 0
+    fi
+    lpid=$(cat "$SWITCH_LOCK" 2>/dev/null)
+    cmd=$(ps -p "${lpid:-0}" -o command= 2>/dev/null)
+    case "$cmd" in *$FAMILY*) ;; *) rm -f "$SWITCH_LOCK"; continue ;; esac  # 陈旧锁清理
+    sleep 1; waited=$((waited+1))
+    [ "$waited" -ge "${1:-$LOCK_TIMEOUT}" ] && return 1
+  done
+}
+lock_release() { rm -f "$SWITCH_LOCK"; }
+trap 'lock_release' EXIT
+
+# ---------- config 读写 ----------
+cfg_field() { # $1=json路径 $2=默认值
+  local v
+  v=$(jq -r "$1 // empty" "$CFG" 2>/dev/null)
+  printf '%s' "${v:-$2}"
+}
+cfg_write() { # $1=完整json文件 (原子)
+  # 注意: tmp 名不得与调用方的 TMPF($CFG.tmp.$$)同名,否则 jq 边读边写同一文件 → 先截断后读空 → config 变 0 字节
+  local tmp="$CFG.write.$$"
+  jq -c . "$1" > "$tmp" 2>/dev/null || { rm -f "$tmp"; die "config invalid"; }
+  mv "$tmp" "$CFG"
+}
+
+daemon_pid() {
+  local p; p=$(cat "$PIDFILE" 2>/dev/null)
+  [ -n "$p" ] && kill -0 "$p" 2>/dev/null && ps -p "$p" -o command= 2>/dev/null | grep -q "${RC_DAEMON_NAME:-ccr-daemon}" && { printf '%s' "$p"; return 0; }
+  return 1
+}
+
+# ---------- tmux 会话扫描 ----------
+# 实测(2026-12-15, CLI 2.1.181): pane_current_command 报 zsh(claude 在交互 shell 内启动),
+# capture-pane 无 "bypass permissions on" 页脚 → 改用 pane_start_command + 进程树 + 存活检查
+scan_project_panes() { # $1=realpath → 输出启动命令含 claude 的候选会话名(去重)
+  tmux list-panes -a -F '#{session_name}|#{pane_start_command}|#{pane_current_path}' 2>/dev/null \
+    | awk -F'|' -v p="$1" 'tolower($3)==tolower(p) && tolower($2) ~ /claude/ { print $1 }' | sort -u
+}
+claude_live() { # $1=会话名 → pane 内有 claude/node 存活 (实测: pgrep -P 在沙箱下不可用,用 ps+awk)
+  local PP kids c cmd
+  PP=$(tmux list-panes -t "$1" -F '#{pane_pid}' 2>/dev/null) || return 1
+  [ -n "$PP" ] || return 1
+  # 形态1: tmux new-session "claude ..." → pane_pid 就是 claude 本体
+  cmd=$(ps -o command= -p "$PP" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+  case "$cmd" in *claude*|*node*) return 0 ;; esac
+  # 形态2: claude 在交互 shell 内启动 → claude 是 pane_pid 的子进程(实测:嵌交互 shell 的会话)
+  kids=$(ps -axo pid=,ppid= 2>/dev/null | awk -v r="$PP" '$2==r {print $1}')
+  for c in $kids; do
+    cmd=$(ps -o command= -p "$c" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+    case "$cmd" in *claude*|*node*) return 0 ;; esac
+  done
+  return 1
+}
+bypass_ok() { # $1=会话名 → 启动命令含 bypassPermissions(启动模式证据;页脚在本版本不可见)
+  local sc
+  sc=$(tmux list-panes -t "$1" -F '#{pane_start_command}' 2>/dev/null | tr '[:upper:]' '[:lower:]')
+  case "$sc" in *bypasspermissions*) return 0 ;; esac
+  return 1
+}
+
+# ---------- 信箱积压列出 ----------
+list_backlog() { # 输出 "id|created_at|预览"
+  local f id ts text
+  for f in "$ROOT/inbox"/*.json; do
+    [ -f "$f" ] || continue
+    id=$(jq -r '.id // empty' "$f" 2>/dev/null) || continue
+    ts=$(jq -r '.created_at // empty' "$f" 2>/dev/null)
+    text=$(jq -r '.text // empty' "$f" 2>/dev/null | tr '\n' ' ' | cut -c1-60)
+    printf '%s|%s|%s\n' "$id" "$ts" "$text"
+  done
+}
+
+# ================ start ================
+cmd_start() {
+  local dirarg="${1:-}" accept="${2:-}"
+  [ -n "$dirarg" ] || die "用法: $SELF start <项目目录> [--accept-backlog]"
+  local REAL NAME SESS
+  REAL=$(realpath "$dirarg" 2>/dev/null) || die "目录不存在: $dirarg"
+  [ -d "$REAL" ] || die "不是目录: $REAL"
+  case "$REAL" in "$HOME"|"$HOME"/*) ;; *) die "目录必须在 \$HOME 之下" ;; esac
+  NAME=$(basename "$REAL")
+  local HASH; HASH=$(printf '%s' "$REAL" | shasum -a 256 | cut -c1-8)
+
+  # ---- 第2步: 只读选择目标会话(门禁通过前不创建会话) ----
+  local panes N live="" s
+  for s in $(scan_project_panes "$REAL"); do
+    claude_live "$s" && live="${live}${s}"$'\n'   # 只保留 claude 进程存活的会话
+  done
+  panes=$(printf '%s' "$live")
+  N=$(printf '%s' "$panes" | grep -c . || true)
+  if [ "$N" -ge 2 ]; then
+    log "同一项目有多个 Claude 会话,不猜选,请在本机处理后重试:"
+    printf '%s\n' "$panes" | sed 's/^/  - /'
+    exit 1
+  elif [ "$N" -eq 1 ]; then
+    SESS=$(printf '%s' "$panes" | head -1)
+    bypass_ok "$SESS" || die "会话 $SESS 未处于 bypassPermissions(页脚无 'bypass permissions on'),请先在该会话切换模式"
+    log "复用已有会话: $SESS"
+  else
+    SESS="rc-${NAME}-${HASH}"
+    # 有 CC 历史 → --continue 接最近会话; 无历史 → 普通启动
+    local ENC CONTINUE_FLAG=""
+    ENC=$(printf '%s' "$REAL" | sed 's/[\/.]/-/g')
+    if compgen -G "$CC_PROJECTS/$ENC/*.jsonl" > /dev/null; then
+      CONTINUE_FLAG="--continue"
+      log "检测到该项目 CC 历史,将用 --continue 接最近一次会话(可 attach 后 /resume 改选)"
+    else
+      log "无 CC 历史,普通启动新会话"
+    fi
+  fi
+
+  # ---- 第3步: 取全局切换锁 ----
+  lock_acquire || die "无法取得切换锁(其他 $SELF 操作进行中)"
+
+  # ---- 第4步: 冻结旧消费者(两阶段切换之一) ----
+  local OLD_CFG OLD_PID CUTOVER="" NEED_WAIT_EXIT=0
+  OLD_CFG=$(cat "$CFG" 2>/dev/null || echo '{}')
+  OLD_PID=$(daemon_pid || true)
+  if [ -n "$OLD_PID" ]; then
+    local FLAG_TS TMPF
+    FLAG_TS=$(now)
+    TMPF="$CFG.tmp.$$"
+    jq -c --arg ts "$FLAG_TS" '.quiescing=true | .quiescing_set_at=$ts' \
+      <(printf '%s' "$OLD_CFG") > "$TMPF" && cfg_write "$TMPF" || die "写入冻结标志失败"
+    local waited=0 qts
+    while :; do
+      qts=$(jq -r '.ts // empty' "$QFILE" 2>/dev/null)
+      if [ -n "$qts" ] && [[ "$qts" > "$FLAG_TS" || "$qts" == "$FLAG_TS" ]]; then
+        break
+      fi
+      sleep 2; waited=$((waited+2))
+      if [ "$waited" -ge 60 ]; then
+        TMPF="$CFG.tmp.$$"
+        jq -c '.quiescing=false' <(printf '%s' "$OLD_CFG") > "$TMPF" && cfg_write "$TMPF"
+        die "旧守护进程未确认冻结,已放弃切换(遥控保持原状)"
+      fi
+    done
+    CUTOVER=$(now)          # cutover_at = 冻结确认时刻
+    NEED_WAIT_EXIT=1
+    log "旧守护进程已冻结(pid $OLD_PID),消息仍会进入信箱但不再被消费"
+  fi
+
+  # ---- 第5步: 冻结期间检查并确认积压 ----
+  local APPROVED="[]"
+  local backlog_html
+  backlog_html=$(list_backlog)
+  if [ -n "$backlog_html" ]; then
+    log "信箱有未确认积压(消息不绑定项目,须确认归属后才放行):"
+    printf '%s\n' "$backlog_html" | while IFS='|' read -r id ts text; do
+      log "  $id  $ts  ${text:-（空）}"
+    done
+    local ans=""
+    if [ "$accept" = "--accept-backlog" ]; then
+      ans="y"
+    else
+      printf '全部属于项目 [%s]? 输入 y 放行 / 其他取消切换: ' "$NAME" >&2
+      read -r ans
+    fi
+    if [ "$ans" = "y" ]; then
+      APPROVED=$(printf '%s\n' "$backlog_html" | cut -d'|' -f1 | jq -R . | jq -s .)
+    else
+      if [ "$NEED_WAIT_EXIT" -eq 1 ]; then
+        local TMPF="$CFG.tmp.$$"
+        jq -c '.quiescing=false' <(printf '%s' "$OLD_CFG") > "$TMPF" && cfg_write "$TMPF"
+      fi
+      die "已取消切换,遥控保持原状(积压留置信箱,可用 $SELF backlog 逐条处置)"
+    fi
+  fi
+
+  # ---- 第6步: 提交新目标(两阶段切换之二) ----
+  local OLD_GEN NEW_GEN
+  OLD_GEN=$(printf '%s' "$OLD_CFG" | jq -r '.generation // 0')
+  NEW_GEN=$((OLD_GEN + 1))
+  [ -n "$CUTOVER" ] || CUTOVER=$(now)
+  local TMPF="$CFG.tmp.$$"
+  jq -n --arg sess "$SESS" --arg dir "$REAL" --arg name "$NAME" \
+     --argjson gen "$NEW_GEN" --arg cut "$CUTOVER" --argjson ids "$APPROVED" \
+     '{tmux_sess:$sess, project_dir:$dir, project_name:$name, generation:$gen,
+       cutover_at:$cut, handshake_ok_at:null, approved_ids:$ids,
+       quiescing:false, active:false}' > "$TMPF"
+  cfg_write "$TMPF"
+  log "已提交新目标: $NAME (generation $NEW_GEN)"
+
+  if [ "$NEED_WAIT_EXIT" -eq 1 ]; then
+    local w=0
+    while daemon_pid >/dev/null 2>&1; do
+      sleep 2; w=$((w+2))
+      if [ "$w" -ge 120 ]; then
+        printf '%s' "$OLD_CFG" > "$TMPF" && cfg_write "$TMPF"
+        die "旧守护进程未按时退出,已恢复原配置;请检查后重试"
+      fi
+    done
+    log "旧守护进程已退出"
+  fi
+
+  # ---- 第7步: 创建或复用目标 Claude 会话 ----
+  if [ "$N" -eq 0 ]; then
+    if tmux has-session -t "$SESS" 2>/dev/null; then
+      die "tmux 会话 $SESS 已存在但扫描未发现 claude 会话,请人工检查 (tmux attach -t $SESS)"
+    fi
+    tmux new-session -d -s "$SESS" -c "$REAL" \
+      "claude $CONTINUE_FLAG --permission-mode bypassPermissions" \
+      || die "tmux 会话创建失败"
+    sleep 1
+    tmux has-session -t "$SESS" 2>/dev/null || die "tmux 会话创建后消失,请人工检查"
+    log "已创建会话: $SESS$([ -n "$CONTINUE_FLAG" ] && echo ' (--continue 接最近会话)')"
+  fi
+
+  # ---- 第8步: 启动新守护进程(先恢复旧任务,再握手) ----
+  # 关键: 先释放切换锁再启动——daemon 握手要写 config 需持锁,若本脚本持锁等待 active 会互等死锁
+  lock_release
+  RC_TMUX_SESS="$SESS" nohup python3 "$DAEMON" >> "$DDIR/stdout.log" 2>&1 &
+  local w=0
+  while ! daemon_pid >/dev/null 2>&1; do
+    sleep 1; w=$((w+1)); [ "$w" -ge 10 ] && die "新守护进程未启动,查看 $DDIR/stdout.log"
+  done
+  log "新守护进程已启动(pid $(cat "$PIDFILE"))"
+
+  # ---- 第9步: 等握手(最长 180s) ----
+  local w=0
+  while :; do
+    [ "$(cfg_field '.active' 'false')" = "true" ] && break
+    daemon_pid >/dev/null 2>&1 || die "守护进程在握手阶段退出(见 daemon.log),目标配置已保留,可直接重试 $SELF start $REAL"
+    sleep 2; w=$((w+2))
+    if [ "$w" -ge 200 ]; then
+      die "握手超时未完成(消息不会被执行);目标配置已保留,回本机查看 daemon.log 后重试"
+    fi
+  done
+
+  # ---- 第10步: 成功输出(产品 §3.1 文案) ----
+  log ""
+  log "✅ 遥控已开启: $NAME"
+  log "   会话: $SESS ($(cfg_field '.generation' '?'))"
+  log "   手机发送的新任务将交给这个项目;旧项目未完成的任务按恢复语义处理(不重跑)"
+  log ""
+  log "常用: tmux attach -t $SESS  |  $SELF status  |  $SELF stop"
+}
+
+# ================ stop ================
+cmd_stop() {
+  lock_acquire || die "无法取得切换锁(其他 $SELF 操作进行中)"
+  local OLD_PID TMPF
+  OLD_PID=$(daemon_pid || true)
+  if [ -z "$OLD_PID" ]; then
+    log "遥控当前未开启(无运行中的守护进程)"
+    return 0
+  fi
+  local FLAG_TS; FLAG_TS=$(now)
+  if [ -f "$CFG" ]; then
+    TMPF="$CFG.tmp.$$"
+    jq -c --arg ts "$FLAG_TS" '.quiescing=true | .quiescing_set_at=$ts' "$CFG" > "$TMPF" 2>/dev/null \
+      && cfg_write "$TMPF" || log "WARN: config 更新失败,直接停止守护进程"
+  fi
+  local waited=0 qts
+  while :; do
+    qts=$(jq -r '.ts // empty' "$QFILE" 2>/dev/null)
+    [ -n "$qts" ] && { [[ "$qts" > "$FLAG_TS" || "$qts" == "$FLAG_TS" ]] && break; }
+    sleep 2; waited=$((waited+2))
+    [ "$waited" -ge 30 ] && break   # 超时也继续停止(SIGTERM 安全)
+  done
+  kill "$OLD_PID" 2>/dev/null
+  local w=0
+  while kill -0 "$OLD_PID" 2>/dev/null && [ "$w" -lt 10 ]; do sleep 1; w=$((w+1)); done
+  kill -0 "$OLD_PID" 2>/dev/null && { kill -9 "$OLD_PID" 2>/dev/null; log "已强制结束守护进程"; }
+  rm -f "$PIDFILE"
+  if [ -f "$CFG" ]; then
+    TMPF="$CFG.tmp.$$"
+    jq -c '.active=false | .quiescing=false' "$CFG" > "$TMPF" 2>/dev/null && cfg_write "$TMPF"
+  fi
+  local bl; bl=$(list_backlog | grep -c . || true)
+  log ""
+  log "✅ 遥控已关闭,不会接收新的远程任务。正在运行的 Claude 任务可能继续在电脑上执行。"
+  log "   tmux 会话保留;本机可继续使用。"
+  [ "${bl:-0}" -gt 0 ] && log "   信箱有 ${bl} 条消息未处理;下次开启时会列出并要求你确认归属。"
+  log ""
+  return 0
+}
+
+# ================ status ================
+cmd_status() {
+  local pid gen name sess active
+  pid=$(daemon_pid 2>/dev/null || true)
+  gen=$(cfg_field '.generation' '-')
+  name=$(cfg_field '.project_name' '(未配置)')
+  sess=$(cfg_field '.tmux_sess' '(未配置)')
+  active=$(cfg_field '.active' 'false')
+  echo "目标项目:   $name"
+  echo "tmux 会话:  $sess"
+  echo "generation: $gen   active: $active"
+  if [ -n "$pid" ]; then
+    echo "守护进程:   运行中 (pid $pid)"
+  else
+    echo "守护进程:   未运行 → 遥控未开启,手机消息只会留在信箱"
+  fi
+  local sid infl
+  sid=$(jq -r '.session_id // empty' "$STATE" 2>/dev/null)
+  infl=$(jq -r '.inflight.task_id // empty' "$STATE" 2>/dev/null)
+  [ -n "$sid" ] && echo "绑定会话:   $sid"
+  [ -n "$infl" ] && echo "执行中任务: $infl"
+  local ni np
+  ni=$(list_backlog | grep -c . || true)
+  np=$(ls "$ROOT/processing"/*.json 2>/dev/null | grep -c . || true)
+  echo "信箱积压:   inbox=${ni:-0} processing=${np:-0}"
+  if [ "${ni:-0}" -gt 0 ]; then
+    echo "积压明细:"
+    local cut ok
+    cut=$(cfg_field '.handshake_ok_at' '')
+    list_backlog | while IFS='|' read -r id ts text; do
+      ok=""
+      if [ -n "$cut" ] && { [[ "$ts" < "$cut" ]] || [[ "$ts" == "$cut" ]]; }; then
+        if ! jq -e --arg id "$id" '.approved_ids | index($id)' "$CFG" >/dev/null 2>&1; then
+          ok="  [项目未确认]"
+        fi
+      fi
+      echo "  $id  $ts  ${text:-（空）}$ok"
+    done
+  fi
+}
+
+# ================ backlog ================
+cmd_backlog() {
+  local sub="${1:-}"
+  case "$sub" in
+    ""|list)
+      local cut; cut=$(cfg_field '.handshake_ok_at' '')
+      local n=0
+      list_backlog | while IFS='|' read -r id ts text; do
+        local tag=""
+        if [ -n "$cut" ] && { [[ "$ts" < "$cut" ]] || [[ "$ts" == "$cut" ]]; } \
+           && ! jq -e --arg id "$id" '.approved_ids | index($id)' "$CFG" >/dev/null 2>&1; then
+          tag="  [项目未确认]"
+        fi
+        echo "$id  $ts  ${text:-（空）}$tag"
+        n=$((n+1))
+      done
+      ;;
+    accept)
+      local id="${2:-}"
+      [ -n "$id" ] || die "用法: $SELF backlog accept <task_id>"
+      [ -f "$ROOT/inbox/$id.json" ] || die "消息不在信箱: $id"
+      lock_acquire || die "无法取得切换锁"
+      local TMPF="$CFG.tmp.$$"
+      jq -c --arg id "$id" '.approved_ids = ((.approved_ids // []) + [$id] | unique)' "$CFG" > "$TMPF" 2>/dev/null \
+        || die "config 读取失败"
+      cfg_write "$TMPF"
+      lock_release
+      echo "已批准: $id 交给当前项目 ($(cfg_field '.project_name' '?'))"
+      ;;
+    dismiss)
+      local id="${2:-}"
+      [ -n "$id" ] || die "用法: $SELF backlog dismiss <task_id>"
+      [ -f "$ROOT/inbox/$id.json" ] || die "消息不在信箱: $id"
+      lock_acquire || die "无法取得切换锁"
+      "$RELAY" archive "$id" rejected || { lock_release; die "归档失败"; }
+      local TMPF="$CFG.tmp.$$"
+      jq -c --arg id "$id" '.approved_ids = ((.approved_ids // []) - [$id])' "$CFG" > "$TMPF" 2>/dev/null
+      [ -s "$TMPF" ] && cfg_write "$TMPF"
+      lock_release
+      echo "已归档(不执行): $id"
+      ;;
+    *)
+      die "用法: $SELF backlog [list|accept <id>|dismiss <id>]"
+      ;;
+  esac
+}
+
+# ---- 入口 ----
+case "${1:-}" in
+  start)   shift; cmd_start "$@" ;;
+  stop)    cmd_stop ;;
+  status)  cmd_status ;;
+  backlog) shift; cmd_backlog "$@" ;;
+  *) log "用法: $SELF start <项目目录> [--accept-backlog] | stop | status | backlog [accept|dismiss <task_id>]"; exit 2 ;;
+esac

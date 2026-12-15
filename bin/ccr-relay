@@ -1,0 +1,232 @@
+#!/bin/bash
+# ccr-relay — 受限包装脚本,飞书→信箱→Claude Code 遥控链路的唯一执行入口
+# 安全模型: 固定子命令、固定路径、身份来自 rc.env 而非模型输入、jq 组装 JSON、原子 mv
+# 回程: dispatch/notify 走 openclaw message send CLI 直发(不经模型),
+#       判定依据为 Feishu 返回的真实 messageId(ok:true),不再依赖模型自报
+set -euo pipefail
+
+# ---- 配置(install.sh 生成;含个人化数据,不进仓库;建议对 ~/.config/cc-remote 加 deny 规则) ----
+RC_ENV="${RC_ENV:-$HOME/.config/cc-remote/rc.env}"
+[ -f "$RC_ENV" ] || { echo "ERROR: 缺少配置 $RC_ENV — 请先运行 install.sh" >&2; exit 2; }
+. "$RC_ENV"
+ROOT="${RC_ROOT:?rc.env 缺 RC_ROOT}"
+OWNER_OPEN_ID="${RC_OWNER_OPEN_ID:?rc.env 缺 RC_OWNER_OPEN_ID}"
+OWNER_CHAT_ID="${RC_OWNER_CHAT_ID:?rc.env 缺 RC_OWNER_CHAT_ID}"
+OC_ACCOUNT="${OC_ACCOUNT:?rc.env 缺 OC_ACCOUNT}"            # 飞书通道账号 id
+OC_AGENT="${OC_AGENT:?rc.env 缺 OC_AGENT}"
+SELF="$(basename "$0")"
+OC_SESSION="cc-relay"
+OC_TIMEOUT="180"
+MAX_TEXT_BYTES=102400   # 100KB 正文上限
+
+log() { printf '%s\n' "$*" >&2; }
+die() { log "ERROR: $*"; exit 2; }
+
+# ---- 通用校验 ----
+valid_id() { case "$1" in m_[0-9][0-9]*_[0-9A-Za-z]*) return 0;; *) return 1;; esac; }
+in_root() { # $1=路径 $2=基准目录 → realpath 后必须落在基准目录下
+  python3 -c "import os,sys; p=os.path.realpath(sys.argv[1]); r=os.path.realpath(sys.argv[2]); sys.exit(0 if (p==r or p.startswith(r+os.sep)) else 1)" "$1" "$2"
+}
+no_newlines() { case "$1" in *$'\n'*|*$'\r'*) return 1;; *) return 0;; esac; }
+
+require_state_file() { # $1=id → 校验 processing 或 inbox 中存在其文件,回显绝对路径与当前状态
+  valid_id "$1" || die "bad id"
+  for d in inbox processing; do
+    local f="$ROOT/$d/$1.json"
+    if [ -f "$f" ] && in_root "$f" "$ROOT"; then
+      echo "$f"
+      return 0
+    fi
+  done
+  die "no state file for $1"
+}
+
+set_status() { # $1=file $2=status — jq 原子更新 status
+  local f="$1" s="$2" tmp
+  tmp="${f}.tmp$$"
+  jq -c --arg st "$s" '.status=$st' "$f" > "$tmp" || { rm -f "$tmp"; die "jq failed"; }
+  mv "$tmp" "$f"
+}
+
+# 发送结果判定: 退出码 0 且 openclaw message send 的 JSON 输出 payload.ok==true
+# (payload 含 Feishu messageId,比"模型回复了什么"可信得多)
+send_ok() { # $1=message text → 0=已交付
+  local out rc=0
+  out=$(openclaw message send --channel feishu --account "$OC_ACCOUNT" \
+        --target "$OWNER_CHAT_ID" -m "$1" --json 2>/dev/null) || rc=$?
+  if [ $rc -eq 0 ] && printf '%s' "$out" | jq -e '.payload.ok == true' >/dev/null 2>&1; then
+    return 0
+  fi
+  log "send rc=$rc out=${out:0:200}"
+  return 1
+}
+
+# ---- 子命令: inbox-put <txtfile> ----
+cmd_inbox_put() {
+  # 离线守卫(2026-12-15 机主需求,产品方向 §3.2 期望): daemon 未运行 → 拒收,
+  # 秀秀如实转告"遥控未开启";不再静默排队留信箱。
+  # daemon 活着但切换中/未握手 → 照常收,由 daemon 侧门禁(项目未确认)处置,竞态防护不变。
+  local dpid
+  dpid=$(cat "$ROOT/daemon/daemon.pid" 2>/dev/null || true)
+  if [ -z "$dpid" ] || ! kill -0 "$dpid" 2>/dev/null \
+     || ! ps -p "$dpid" -o command= 2>/dev/null | grep -q "${RC_DAEMON_NAME:-ccr-daemon}"; then
+    die "遥控未开启:电脑上的守护进程没有运行,这条消息没有写入信箱、不会被执行。请先在电脑上启动遥控(双击项目文件夹中的 启动遥控.command)后再发。"
+  fi
+  local txtfile="$1"
+  [ -f "$txtfile" ] || die "txtfile not found"
+  in_root "$txtfile" "$ROOT/tmp" || die "txtfile must be inside $ROOT/tmp"
+  [ ! -L "$txtfile" ] || die "txtfile is symlink"
+  local size
+  size=$(wc -c < "$txtfile" | tr -d ' ')
+  [ "$size" -gt 0 ] || die "empty text"
+  [ "$size" -le "$MAX_TEXT_BYTES" ] || die "text too large ($size bytes)"
+  local id ts tmp out
+  id="m_$(date +%s)_$RANDOM$RANDOM"
+  ts=$(date +%Y-%m-%dT%H:%M:%S%z)
+  tmp="$ROOT/inbox/.tmp-$id.json"
+  # 排他创建防碰撞
+  ( set -o noclobber; : > "$tmp" ) 2>/dev/null || die "id collision, retry"
+  jq -c -n --arg id "$id" --arg ts "$ts" --arg from "$OWNER_OPEN_ID" \
+     --arg chat "$OWNER_CHAT_ID" --rawfile text "$txtfile" \
+     '{id:$id,created_at:$ts,from:$from,chat_id:$chat,text:$text,status:"pending"}' > "$tmp" \
+     || { rm -f "$tmp"; die "jq assemble failed"; }
+  mv "$tmp" "$ROOT/inbox/$id.json"
+  rm -f "$txtfile"
+  printf '%s\n' "$id"
+}
+
+# ---- 子命令: claim <id> (inbox→processing, pending→claimed) ----
+cmd_claim() {
+  local id="$1" src dst
+  valid_id "$id" || die "bad id"
+  src="$ROOT/inbox/$id.json"
+  [ -f "$src" ] || die "not in inbox (claimed elsewhere?)"
+  in_root "$src" "$ROOT" || die "path escape"
+  # 认领前校验身份与结构
+  local from status
+  from=$(jq -r '.from // empty' "$src") || die "bad json"
+  status=$(jq -r '.status // empty' "$src") || die "bad json"
+  [ "$from" = "$OWNER_OPEN_ID" ] || { cmd_archive "$id" rejected; die "sender not owner, archived rejected"; }
+  [ "$status" = "pending" ] || die "bad status $status"
+  dst="$ROOT/processing/$id.json"
+  mv "$src" "$dst"                    # 同卷 rename 原子,只有一个消费者成功
+  set_status "$dst" "claimed"
+  echo "claimed"
+}
+
+# ---- 子命令: start <id> (claimed→running) ----
+cmd_start() {
+  local f; f=$(require_state_file "$1") || die "not found"
+  local st; st=$(jq -r '.status' "$f")
+  [ "$st" = "claimed" ] || die "expected claimed, got $st"
+  set_status "$f" "running"
+  echo "running"
+}
+
+# ---- 子命令: finish <id> (读取 tmp 结果文件, 原子落 <id>.result, running→result_ready) ----
+cmd_finish() {
+  local id="$1" resfile="$2" f st
+  f=$(require_state_file "$id") || die "not found"
+  st=$(jq -r '.status' "$f")
+  [ "$st" = "running" ] || die "expected running, got $st"
+  [ -f "$resfile" ] || die "result file missing"
+  in_root "$resfile" "$ROOT/tmp" || die "result file must be inside $ROOT/tmp"
+  [ ! -L "$resfile" ] || die "result file is symlink"
+  local size; size=$(wc -c < "$resfile" | tr -d ' ')
+  [ "$size" -gt 0 ] || die "empty result"
+  [ "$size" -le $((MAX_TEXT_BYTES*4)) ] || die "result too large"
+  mv "$resfile" "$ROOT/processing/$id.result"     # 原子改名=完整结果标记
+  set_status "$f" "result_ready"
+  echo "result_ready"
+}
+
+# ---- 子命令: dispatch <id> (result_ready→sending→sent|delivery_unknown) ----
+cmd_dispatch() {
+  local id="$1" f st res
+  f=$(require_state_file "$id") || die "not found"
+  st=$(jq -r '.status' "$f")
+  [ "$st" = "result_ready" ] || die "expected result_ready, got $st"
+  res="$ROOT/processing/$id.result"
+  [ -f "$res" ] || { cmd_archive "$id" interrupted; die "result file missing, archived interrupted"; }
+
+  set_status "$f" "sending"
+  if send_ok "$(cat "$res")"; then
+    local ts; ts=$(date +%Y-%m-%dT%H:%M:%S%z)
+    local tmp
+    tmp=$(mktemp "$ROOT/receipts/.arch.XXXXXX")
+    jq -c --arg sent "$ts" --arg st "sent" '.status=$st | .sent_at=$sent' "$f" > "$tmp"
+    mv "$tmp" "$ROOT/archive/sent/$id.json"
+    rm -f "$ROOT/processing/$id.result" "$ROOT/processing/$id.json"
+    echo "SENT"
+  else
+    local tmp
+    tmp=$(mktemp "$ROOT/receipts/.arch.XXXXXX")
+    jq -c --arg st "delivery_unknown" '.status=$st' "$f" > "$tmp"
+    mv "$tmp" "$ROOT/archive/delivery_unknown/$id.json"
+    rm -f "$ROOT/processing/$id.result" "$ROOT/processing/$id.json"
+    echo "DELIVERY_UNKNOWN"
+  fi
+}
+
+# ---- 子命令: archive <id> <rejected|malformed|interrupted> ----
+cmd_archive() {
+  local id="$1" term="${2:-interrupted}" f
+  case "$term" in rejected|malformed|interrupted) ;; *) die "bad terminal state";; esac
+  valid_id "$id" || die "bad id"
+  local src=""
+  for d in inbox processing; do
+    [ -f "$ROOT/$d/$id.json" ] && { src="$ROOT/$d/$id.json"; break; }
+  done
+  [ -n "$src" ] || die "no file to archive"
+  in_root "$src" "$ROOT" || die "path escape"
+  local tmp
+  tmp=$(mktemp "$ROOT/receipts/.arch.XXXXXX")
+  jq -c --arg st "$term" --arg ts "$(date +%Y-%m-%dT%H:%M:%S%z)" '.status=$st | .archived_at=$ts' "$src" > "$tmp"
+  mv "$tmp" "$ROOT/archive/$term/$id.json"
+  rm -f "$src"
+  rm -f "$ROOT/processing/$id.result" "$ROOT/receipts/$id.payload.json"
+  echo "archived:$term"
+}
+
+# ---- 子命令: status [id] ----
+cmd_status() {
+  if [ $# -ge 1 ]; then
+    local f; f=$(require_state_file "$1") || die "not found"
+    jq -c '{id,status,created_at,sent_at}' "$f"
+  else
+    for d in inbox processing; do
+      for fp in "$ROOT/$d"/*.json; do
+        [ -f "$fp" ] || continue
+        jq -c '{id,status,file:(input_filename)}' "$fp" 2>/dev/null || echo "malformed: $fp"
+      done
+    done
+  fi
+}
+
+# ---- 子命令: notify <txtfile> (状态机之外的一次性推送:过期预警/中断通知) ----
+cmd_notify() {
+  local txtfile="$1"
+  [ -f "$txtfile" ] || die "txtfile not found"
+  in_root "$txtfile" "$ROOT/tmp" || die "txtfile must be inside $ROOT/tmp"
+  [ ! -L "$txtfile" ] || die "txtfile is symlink"
+  if send_ok "$(cat "$txtfile")"; then
+    rm -f "$txtfile"
+    echo "SENT"
+  else
+    echo "DELIVERY_UNKNOWN"
+  fi
+}
+
+# ---- 入口 ----
+[ $# -ge 1 ] || { log "usage: $SELF <inbox-put|claim|start|finish|dispatch|archive|notify|status> ..."; exit 2; }
+case "$1" in
+  inbox-put) shift; [ $# -eq 1 ] || die "inbox-put takes 1 arg"; cmd_inbox_put "$1" ;;
+  claim)     shift; [ $# -eq 1 ] || die "claim takes 1 arg"; cmd_claim "$1" ;;
+  start)     shift; [ $# -eq 1 ] || die "start takes 1 arg"; cmd_start "$1" ;;
+  finish)    shift; [ $# -eq 2 ] || die "finish takes 2 args"; cmd_finish "$1" "$2" ;;
+  dispatch)  shift; [ $# -eq 1 ] || die "dispatch takes 1 arg"; cmd_dispatch "$1" ;;
+  archive)   shift; [ $# -eq 2 ] || die "archive takes 2 args"; cmd_archive "$1" "$2" ;;
+  notify)    shift; [ $# -eq 1 ] || die "notify takes 1 arg"; cmd_notify "$1" ;;
+  status)    shift; cmd_status "$@" ;;
+  *) die "unknown subcommand: $1" ;;
+esac

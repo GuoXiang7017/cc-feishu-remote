@@ -1,0 +1,588 @@
+#!/usr/bin/env python3
+# ccr-daemon — 手机遥控守护进程
+# 设计要点(状态机/注入/解析逻辑):
+#   1. config.json(目标)与 state.json(任务状态)拆分; 切换不清 state.json
+#   2. 两阶段切换: quiescing 冻结确认(quiesced.json) + generation 变更退出
+#   3. 切换窗口消息留置: created_at <= handshake_ok_at 且未批准 → 不注入,只提醒一次
+#   4. 握手全库扫描 CC 项目 transcripts(唯一命中;零/多命中 fail closed;token 未落盘周期重注入)
+#   5. 共享切换锁 switch.lock 与 ccr-rc 互斥; pid 文件; 目标 active 才认领
+#   6. 回执头部【项目名 · 任务号】; 认领即推送(relay notify)让手机第一时间看到项目名
+#   7. in-flight 记录自带 transcript 路径,恢复按记录归档,与新指向无关
+# 职责单一: 信箱 → tmux 注入 → 回合收集 → relay finish/dispatch。
+# 无模型调用; 不解析任务语义; 不执行任务命令。
+import glob, json, os, re, signal, subprocess, sys, time
+
+def _load_rc_env():
+    p = os.path.expanduser(os.environ.get("RC_ENV", "~/.config/cc-remote/rc.env"))
+    if not os.path.exists(p):
+        sys.exit("ERROR: 缺少配置 %s — 请先运行 install.sh" % p)
+    cfg = {}
+    for line in open(p, errors="replace"):
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        cfg[k.strip()] = v.strip().strip('"').strip("'")
+    return cfg
+
+_ENV = _load_rc_env()
+ROOT          = os.environ.get("RC_MAILBOX") or _ENV["RC_ROOT"]
+DDIR          = ROOT + "/daemon"
+LOCK_PATH     = DDIR + "/daemon.lock"      # 单实例锁
+SWITCH_LOCK   = DDIR + "/switch.lock"      # 与 ccr-rc 共享的互斥锁
+PID_PATH      = DDIR + "/daemon.pid"
+CFG_PATH      = DDIR + "/config.json"
+STATE_PATH    = DDIR + "/state.json"
+QUIESCED_PATH = DDIR + "/quiesced.json"
+LOG_PATH      = DDIR + "/daemon.log"
+RELAY         = os.path.join(_ENV["RC_BIN"], _ENV.get("RC_RELAY_NAME", "ccr-relay"))
+CC_PROJECTS   = _ENV.get("CC_PROJECTS_DIR", os.path.expanduser("~/.claude/projects"))
+RC_RC_NAME     = _ENV.get("RC_RC_NAME", "ccr-rc")
+RC_DAEMON_NAME = _ENV.get("RC_DAEMON_NAME", "ccr-daemon")
+FAMILY_TOKEN   = _ENV.get("RC_FAMILY_TOKEN", "ccr")   # 进程名共同前缀,用于锁持有者识别
+CC_VERSION    = "2.1.181"
+DELIVERY_WAIT   = 15    # 注入后等待 user 条目出现(秒)
+HANDSHAKE_WAIT  = 180   # 握手 token 落盘等待(秒)
+HANDSHAKE_REINJECT = 10 # token 未落盘时周期性重注入(秒)——新建会话慢启动/首启信任弹窗会吞掉首次注入
+TURN_TIMEOUT    = 900   # 单任务回合上限(秒)
+POLL            = 2
+HANDSHAKE_PREFIX= "RC-HANDSHAKE"
+
+_cfg0 = {}
+try: _cfg0 = json.load(open(CFG_PATH))
+except (OSError, ValueError): pass
+# 目标三要素: env 优先于 config 优先于默认值; daemon 一生只服务一个目标
+TMUX_SESS     = os.environ.get("RC_TMUX_SESS") or _cfg0.get("tmux_sess") or "cc-main"
+MY_GENERATION = int(_cfg0.get("generation") or 0)
+PROJECT_NAME  = (_cfg0.get("project_name")
+                 or os.path.basename(_cfg0.get("project_dir") or "")
+                 or TMUX_SESS)
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+def log(event, **kw):
+    rec = {"ts": now(), "event": event}
+    rec.update(kw)
+    with open(LOG_PATH, "a") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+def run(args, timeout=30):
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+
+def relay(*args, timeout=30):
+    return run([RELAY, *args], timeout=timeout)
+
+class GenChanged(Exception):
+    """config 中 generation 已变 → 本实例退出,由新实例接管(未决任务留 state.json 供恢复)"""
+
+# ---------- 单实例锁(v2 原样) ----------
+def acquire_lock():
+    for attempt in range(2):
+        try:
+            fd = os.open(LOCK_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.write(fd, str(os.getpid()).encode()); os.close(fd)
+            return True
+        except FileExistsError:
+            try:
+                pid = int(open(LOCK_PATH).read().strip())
+                os.kill(pid, 0)
+                out = run(["ps", "-p", str(pid), "-o", "command="]).stdout
+                if RC_DAEMON_NAME in out:
+                    return False
+            except (ValueError, ProcessLookupError, OSError):
+                pass
+            log("lock_stale_removed")
+            os.unlink(LOCK_PATH)
+    return False
+
+# ---------- 共享切换锁(与 ccr-rc 互斥) ----------
+def _switch_stale_clean():
+    try:
+        pid = int(open(SWITCH_LOCK).read().strip())
+        os.kill(pid, 0)
+        out = run(["ps", "-p", str(pid), "-o", "command="]).stdout
+        if FAMILY_TOKEN in out:
+            return False                    # 活着的 ccr-rc/daemon 持有
+        return True
+    except (ValueError, ProcessLookupError, OSError):
+        return True
+
+def switch_trylock():
+    for _ in range(2):
+        try:
+            fd = os.open(SWITCH_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.write(fd, str(os.getpid()).encode()); os.close(fd)
+            return True
+        except FileExistsError:
+            if _switch_stale_clean():
+                try: os.unlink(SWITCH_LOCK)
+                except OSError: pass
+                continue
+            return False
+    return False
+
+def switch_lock(timeout=30):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if switch_trylock():
+            return True
+        time.sleep(0.5)
+    return False
+
+def switch_unlock():
+    try: os.unlink(SWITCH_LOCK)
+    except OSError: pass
+
+# ---------- config(目标)读写; 写必须持共享锁 ----------
+_CFG_WARNED = [False]
+def load_config():
+    try: return json.load(open(CFG_PATH))
+    except (OSError, ValueError):
+        if not _CFG_WARNED[0]:          # 只告警一次,避免轮询刷日志; config 损坏时冻结/认领都会静默失效,必须留痕
+            _CFG_WARNED[0] = True
+            log("config_unreadable", path=CFG_PATH)
+        return {}
+
+def config_update(fn):
+    """持锁原子更新 config; fn(cfg) 原地修改"""
+    if not switch_lock(30):
+        log("config_update_lock_fail"); return False
+    try:
+        cfg = load_config()
+        fn(cfg)
+        tmp = CFG_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, CFG_PATH)
+        return True
+    finally:
+        switch_unlock()
+
+def check_gen():
+    cfg = load_config()
+    if int(cfg.get("generation") or 0) != MY_GENERATION:
+        raise GenChanged()
+    return cfg
+
+def quiesced_ack():
+    tmp = QUIESCED_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"pid": os.getpid(), "ts": now()}, f)
+    os.replace(tmp, QUIESCED_PATH)
+    log("quiesced_ack")                  # 冻结确认是切换的关键节点,必须可从日志观测
+
+# ---------- 会话绑定(握手): 全库扫描,唯一命中 ----------
+def tmux_alive():
+    return run(["tmux", "has-session", "-t", TMUX_SESS]).returncode == 0
+
+def find_handshake_token(tok, since):
+    """扫描全部项目 transcripts; 只看注入之后有写入的文件。
+    返回命中文件列表; 唯一命中才可用(零/多命中 fail closed)。"""
+    hits = []
+    for proj in sorted(glob.glob(CC_PROJECTS + "/*/")):
+        for p in glob.glob(proj + "*.jsonl"):
+            try:
+                if os.path.getmtime(p) < since:
+                    continue
+                hit = False
+                for line in open(p, errors="replace"):
+                    if tok in line:
+                        d = json.loads(line)
+                        if d.get("type") == "user":
+                            hit = True
+                            break
+                if hit:
+                    hits.append(p)
+            except (OSError, json.JSONDecodeError):
+                continue
+    return hits
+
+def handshake(state):
+    if not tmux_alive():
+        log("handshake_fail", reason="tmux session missing"); return False
+    tok = f"{HANDSHAKE_PREFIX}-{os.getpid()}-{int(time.time())}"
+    inj_at = time.time()
+    inject_text(tok)
+    log("handshake_sent", token=tok, target=TMUX_SESS)
+    since = inj_at - 10
+    deadline = time.time() + HANDSHAKE_WAIT
+    last_inj = inj_at
+    reinject_n = 0
+    while time.time() < deadline:
+        hits = find_handshake_token(tok, since)
+        if len(hits) > 1:
+            log("handshake_fail", reason="token matched %d transcripts" % len(hits))
+            return False
+        if len(hits) == 1:
+            p = hits[0]
+            state["session_id"] = os.path.basename(p)[:-6]
+            state["transcript"] = p
+            state["bound_generation"] = MY_GENERATION
+            save_state(state)
+            ok = config_update(lambda c: (c.__setitem__("handshake_ok_at", now()),
+                                          c.__setitem__("active", True)))
+            if not ok:
+                log("handshake_fail", reason="config update failed"); return False
+            log("handshake_ok", session_id=state["session_id"], generation=MY_GENERATION)
+            return True
+        # token 迟迟不落盘 → 重注入(同一 pane 同一会话,不会造成多命中)
+        if time.time() - last_inj >= HANDSHAKE_REINJECT:
+            inject_text(tok)
+            reinject_n += 1
+            last_inj = time.time()
+            log("handshake_reinject", attempt=reinject_n, target=TMUX_SESS)
+        time.sleep(POLL)
+    log("handshake_fail", reason="token not found in transcripts")
+    return False
+
+# ---------- 注入 (逐行 send-keys -l, 行间 M-Enter) ----------
+def inject_text(body):
+    lines = body.split("\n")
+    t = ["tmux", "send-keys", "-t", TMUX_SESS]
+    for i, ln in enumerate(lines):
+        run(t + ["-l", ln])
+        if i < len(lines) - 1:
+            run(t + ["M-Enter"])
+    run(t + ["Enter"])
+
+def capture_pane():
+    r = run(["tmux", "capture-pane", "-t", TMUX_SESS, "-p"])
+    return r.stdout if r.returncode == 0 else ""
+
+BLOCKED_PATTERNS = ["do you want", "enter to confirm", "esc to cancel", "❯ 1."]
+def pane_blocked():
+    low = capture_pane().lower()
+    return any(p in low for p in BLOCKED_PATTERNS)
+
+# ---------- transcript 解析 (v2 原样) ----------
+def is_real_user_msg(d):
+    """区分真人输入与工具结果条目(工具结果在 JSONL 中也是 user 类型)"""
+    if d.get("isMeta"): return False
+    c = d.get("message", {}).get("content")
+    if isinstance(c, list) and any(isinstance(x, dict) and x.get("type") == "tool_result" for x in c):
+        return False
+    return True
+
+def user_entries_since(path, offset):
+    out = []
+    with open(path, errors="replace") as f:
+        f.seek(offset)
+        pos = offset
+        for line in f:
+            start = pos
+            pos += len(line.encode("utf-8", "replace"))
+            try: d = json.loads(line)
+            except json.JSONDecodeError: continue
+            if d.get("type") == "user" and is_real_user_msg(d):
+                c = d.get("message", {}).get("content")
+                if isinstance(c, list):
+                    c = " ".join(x.get("text","") for x in c
+                                 if isinstance(x, dict) and x.get("type") == "text")
+                out.append((pos, str(c)))
+    return out
+
+def scan_turn(path, start_offset):
+    done, ambiguous, last_assistant = False, False, None
+    with open(path, errors="replace") as f:
+        f.seek(start_offset)
+        for line in f:
+            try: d = json.loads(line)
+            except json.JSONDecodeError: continue
+            t = d.get("type")
+            if t == "assistant":
+                last_assistant = d
+            elif t == "system" and d.get("subtype") == "turn_duration":
+                done = True
+                break
+            elif t == "user" and is_real_user_msg(d):
+                ambiguous = True
+                break
+    if not done:
+        return False, ambiguous, None
+    if ambiguous or last_assistant is None:
+        return True, ambiguous, None
+    blocks = last_assistant.get("message", {}).get("content", [])
+    texts = [b.get("text","") for b in blocks
+             if isinstance(b, dict) and b.get("type") == "text"]
+    reply = "\n".join(x for x in texts if x).strip()
+    return True, False, (reply if reply else None)
+
+def transcript_size(path):
+    try: return os.path.getsize(path)
+    except OSError: return 0
+
+# ---------- sidecar 状态 ----------
+def save_state(s):
+    tmp = STATE_PATH + ".tmp"
+    with open(tmp, "w") as f: json.dump(s, f, ensure_ascii=False)
+    os.replace(tmp, STATE_PATH)
+
+def load_state():
+    if os.path.exists(STATE_PATH):
+        return json.load(open(STATE_PATH))
+    return {"session_id": None, "transcript": None, "inflight": None, "frozen": False}
+
+def clear_inflight(state):
+    state["inflight"] = None
+    save_state(state)
+
+def consume_approved(tid):
+    def fn(cfg):
+        ids = cfg.get("approved_ids") or []
+        if tid in ids:
+            ids.remove(tid)
+            cfg["approved_ids"] = ids
+    config_update(fn)
+
+def archive_and_notify(state, term, msg):
+    inf = state.get("inflight") or {}
+    tid = inf.get("task_id")
+    if tid:
+        r = relay("archive", tid, term)
+        log("archived", task_id=tid, term=term, rc=r.returncode)
+        consume_approved(tid)
+    warn = ROOT + "/tmp/notify-%d.txt" % os.getpid()   # relay notify 要求文件在 $ROOT/tmp 内
+    with open(warn, "w") as f: f.write(msg)
+    n = relay("notify", warn, timeout=200)
+    log("notified", task_id=tid, rc=n.returncode, out=n.stdout.strip()[:40])
+    clear_inflight(state)
+
+def claim_notify(state):
+    """认领即推送:手机在发消息后几秒内就能看到任务交给了哪个项目(产品方向 §3.2)。"""
+    inf = state.get("inflight") or {}
+    tid = inf.get("task_id")
+    if not tid:
+        return
+    txt = ROOT + "/tmp/notify-claim-%d.txt" % os.getpid()
+    try:
+        with open(txt, "w") as f:
+            f.write("📬 【%s】已收到并开始执行 · 任务 %s" % (PROJECT_NAME, tid))
+        n = relay("notify", txt, timeout=200)
+        log("claim_notified", task_id=tid, rc=n.returncode)
+    except OSError:
+        pass
+
+# ---------- 切换窗口留置 ----------
+def window_active(cfg):
+    return bool(cfg.get("cutover_at") and cfg.get("handshake_ok_at"))
+
+def msg_unconfirmed(cfg, tid, created_at):
+    """窗口内且未获批准 → 项目未确认,不注入。
+    cutover 前的未批准残留同样留置(保守;正常情况下 start 门禁已处理)。"""
+    if not window_active(cfg):
+        return False
+    if tid in (cfg.get("approved_ids") or []):
+        return False
+    return created_at <= cfg["handshake_ok_at"]
+
+def notify_window_once(state, tid):
+    notified = set(state.get("window_notified") or [])
+    if tid in notified:
+        return
+    notified.add(tid)
+    state["window_notified"] = sorted(notified)
+    save_state(state)
+    txt = ROOT + "/tmp/notify-%d.txt" % os.getpid()
+    with open(txt, "w") as f:
+        f.write("⚠️ 消息 %s 到达于切换窗口,无法确定属于哪个项目,已留置信箱未执行。\n"
+                "处理: 手机重发内容,或回本机执行 %s backlog accept %s / dismiss %s。\n"
+                % (tid, RC_RC_NAME, tid, tid))
+    n = relay("notify", txt, timeout=200)
+    log("window_deferred", task_id=tid, rc=n.returncode)
+
+# ---------- 主流程 ----------
+def claim_next(state):
+    if not switch_trylock():
+        return False                        # ccr-rc 操作进行中(冻结),本轮不认领
+    try:
+        cfg = load_config()
+        if not cfg.get("active"):
+            return False                    # 握手未完成,不认领
+        r = relay("status")
+        inbox = []
+        for line in r.stdout.splitlines():
+            try: d = json.loads(line)
+            except json.JSONDecodeError: continue
+            if d.get("status") == "pending":
+                inbox.append(d["id"])
+        if not inbox:
+            return False
+        tid = sorted(inbox)[0]
+        try:
+            cat = json.load(open(f"{ROOT}/inbox/{tid}.json")).get("created_at", "")
+        except (OSError, ValueError):
+            cat = ""
+        if msg_unconfirmed(cfg, tid, cat):
+            # 队头留置,不越过后续消息(保持顺序,防止重排)
+            notify_window_once(state, tid)
+            return True
+        if relay("claim", tid).returncode != 0:
+            log("claim_fail", task_id=tid); return True
+        relay("start", tid)
+        body = json.load(open(f"{ROOT}/processing/{tid}.json")).get("text", "")
+        state["inflight"] = {"task_id": tid, "phase": "injecting",
+                             "transcript": state["transcript"],   # v3: 记录自身 transcript
+                             "generation": MY_GENERATION,
+                             "offset": transcript_size(state["transcript"]),
+                             "turn_start": None,
+                             "body": body, "started_at": time.time()}
+        save_state(state)                    # 先持久化, 后注入
+        log("claim_ok", task_id=tid, phase="injecting")
+        inject_text(body)
+        log("injected", task_id=tid)
+        return True
+    finally:
+        switch_unlock()
+
+def inf_transcript(inf, state):
+    """v3: 优先用 in-flight 记录自带的 transcript(恢复旧任务与新指向无关)"""
+    return inf.get("transcript") or state.get("transcript")
+
+def confirm_delivery(state):
+    inf = state["inflight"]
+    tp = inf_transcript(inf, state)
+    deadline = time.time() + DELIVERY_WAIT
+    while time.time() < deadline:
+        for off, text in user_entries_since(tp, inf["offset"]):
+            if text == inf["body"]:
+                inf["phase"] = "injected_awaiting"
+                inf["turn_start"] = off
+                save_state(state)
+                log("delivery_confirmed", task_id=inf["task_id"])
+                return True
+        time.sleep(POLL)
+    return False
+
+def wait_turn(state):
+    inf = state["inflight"]
+    tid = inf["task_id"]
+    tp = inf_transcript(inf, state)
+    deadline = time.time() + TURN_TIMEOUT
+    while time.time() < deadline:
+        check_gen()                          # generation 变更 → 中止观察,新实例接管恢复
+        if load_config().get("quiescing"):
+            quiesced_ack()                   # 冻结只停认领,in-flight 继续观察
+        done, ambiguous, reply = scan_turn(tp, inf.get("turn_start") or inf["offset"])
+        if done:
+            if ambiguous:
+                log("result_unknown_mixed", task_id=tid)
+                archive_and_notify(state, "interrupted",
+                    f"⚠️ 任务 {tid} 执行期间会话中混入了其他输入,回复归属不可靠,已归档待人工核对,不发回执。")
+                return None
+            if reply is None:
+                log("result_unknown", task_id=tid)
+                archive_and_notify(state, "interrupted",
+                    f"⚠️ 任务 {tid} 回合已结束但无法可靠解析结果,已归档待人工核对(transcript 见会话 {state.get('session_id')})。")
+            return reply
+        if pane_blocked():
+            state["frozen"] = True; save_state(state)
+            log("blocked_session", task_id=tid)
+            archive_and_notify(state, "interrupted",
+                f"⚠️ 检测到会话进入交互/确认状态,任务 {tid} 标记中断,队列已冻结。请回本机检查 tmux 会话 {TMUX_SESS}。")
+            return None
+        time.sleep(POLL)
+    log("turn_timeout", task_id=tid)
+    archive_and_notify(state, "interrupted",
+        f"⚠️ 任务 {tid} 超过 {TURN_TIMEOUT}s 未结束,已归档 interrupted,结果未知,请回本机核对。不自动重跑。")
+    return None
+
+def finish_task(state, reply):
+    inf = state["inflight"]
+    res = f"{ROOT}/tmp/{inf['task_id']}.result.txt"
+    with open(res, "w") as f:
+        f.write(f"【{PROJECT_NAME} · {inf['task_id']}】\n{reply}")   # v3: 回执头部
+    r = relay("finish", inf["task_id"], res)
+    if r.returncode != 0:
+        log("finish_fail", task_id=inf["task_id"], out=r.stderr[:120])
+        archive_and_notify(state, "interrupted", f"⚠️ 任务 {inf['task_id']} 结果落盘失败。")
+        return
+    d = relay("dispatch", inf["task_id"], timeout=220)
+    log("dispatched", task_id=inf["task_id"], out=d.stdout.strip()[:20])
+    tid = inf["task_id"]
+    clear_inflight(state)
+    consume_approved(tid)
+
+def recover(state):
+    inf = state.get("inflight")
+    if not inf: return
+    log("recover_start", task_id=inf.get("task_id"), phase=inf.get("phase"))
+    tid = inf.get("task_id", "")
+    tp = inf_transcript(inf, state)
+    if not tp or not os.path.exists(tp):
+        archive_and_notify(state, "interrupted",
+            f"⚠️ 任务 {tid} 的 transcript 记录缺失,无法确认执行状态,已归档 interrupted,禁止重发,请人工核对。")
+        return
+    if inf["phase"] == "injecting":
+        for off, text in user_entries_since(tp, inf["offset"]):
+            if text == inf.get("body"):
+                inf["phase"] = "injected_awaiting"
+                inf["turn_start"] = off
+                save_state(state)
+                log("recovered_as_awaiting", task_id=tid)
+                return
+        archive_and_notify(state, "interrupted",
+            f"⚠️ 任务 {tid} 落在注入窗口且无法确认是否送达(injection_unknown),已归档,禁止自动重发,请人工核对。")
+    elif inf["phase"] == "injected_awaiting":
+        log("resumed_awaiting", task_id=tid)
+
+def write_pid():
+    with open(PID_PATH, "w") as f:
+        f.write(str(os.getpid()))
+
+def cleanup():
+    log("daemon_stop")
+    for p in (LOCK_PATH, PID_PATH):
+        try: os.unlink(p)
+        except OSError: pass
+
+def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    if not acquire_lock():
+        print("already running"); return 0
+    write_pid()
+    log("daemon_start", pid=os.getpid(), cc_version=CC_VERSION,
+        target=TMUX_SESS, generation=MY_GENERATION, project=PROJECT_NAME)
+    state = load_state()
+    try:
+        recover(state)                       # v3: 先恢复旧任务(按记录的 transcript),再绑定新目标
+        if (state.get("bound_generation") != MY_GENERATION
+                or not state.get("transcript")
+                or not os.path.exists(state["transcript"])):
+            if not handshake(state):
+                return 2          # cleanup 由 finally 统一执行(此前重复调用导致双 daemon_stop 日志)
+        notified_offline = False
+        while True:
+            cfg = check_gen()                # generation 变更 → 退出,让新实例接管
+            s = load_state()
+            inf = s.get("inflight")
+            if inf and inf["phase"] == "injected_awaiting":
+                reply = wait_turn(s)
+                if s.get("frozen"): pass
+                elif reply: finish_task(s, reply)
+                elif s.get("inflight"): clear_inflight(s)
+            elif not s.get("frozen"):
+                if cfg.get("quiescing"):
+                    quiesced_ack()           # 冻结: 只停认领,消息仍进信箱
+                elif not tmux_alive():
+                    if not notified_offline:
+                        log("tmux_offline"); notified_offline = True
+                elif claim_next(s):
+                    notified_offline = False
+                    if s.get("inflight") and s["inflight"]["phase"] == "injecting":
+                        if not confirm_delivery(s):
+                            archive_and_notify(s, "interrupted",
+                                f"⚠️ 任务 {s['inflight']['task_id']} 注入后 {DELIVERY_WAIT}s 未确认送达(injection_unknown),已归档,禁止自动重发,请人工核对。")
+                        else:
+                            claim_notify(s)
+            time.sleep(POLL)
+    except GenChanged:
+        log("daemon_exit_generation", generation=MY_GENERATION)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        cleanup()
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())
